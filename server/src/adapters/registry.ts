@@ -103,6 +103,16 @@ import {
   models as kimiModels,
 } from "@paperclipai/adapter-kimi-local";
 import {
+  execute as lmStudioExecute,
+  listLmStudioModels,
+  sessionCodec as lmStudioSessionCodec,
+  testEnvironment as lmStudioTestEnvironment,
+} from "@paperclipai/adapter-lmstudio-local/server";
+import {
+  agentConfigurationDoc as lmStudioAgentConfigurationDoc,
+  models as lmStudioModels,
+} from "@paperclipai/adapter-lmstudio-local";
+import {
   createHermesGatewayServerAdapter,
   createHermesLocalServerAdapter,
 } from "@paperclipai/hermes-paperclip-adapter";
@@ -393,6 +403,21 @@ const codexLocalAdapter: ServerAdapterModule = {
   getConfigSchema: getCodexConfigSchema,
   getQuotaWindows: codexGetQuotaWindows,
   loginCapability: codexLoginCapability,
+};
+
+const lmStudioLocalAdapter: ServerAdapterModule = {
+  type: "lmstudio_local",
+  runtimeToolDelivery: "native_mcp",
+  execute: lmStudioExecute,
+  testEnvironment: lmStudioTestEnvironment,
+  sessionCodec: lmStudioSessionCodec,
+  supportsToolRefreshOnResume: true,
+  models: lmStudioModels,
+  listModels: listLmStudioModels,
+  supportsLocalAgentJwt: true,
+  supportsInstructionsBundle: false,
+  requiresMaterializedRuntimeSkills: false,
+  agentConfigurationDoc: lmStudioAgentConfigurationDoc,
 };
 
 const paperclipRunnerAdapter: ServerAdapterModule = {
@@ -1059,6 +1084,7 @@ function registerBuiltInAdapters() {
     geminiLocalAdapter,
     grokLocalAdapter,
     kimiLocalAdapter,
+    lmStudioLocalAdapter,
     hermesGatewayAdapter,
     hermesLocalAdapter,
     openclawGatewayAdapter,

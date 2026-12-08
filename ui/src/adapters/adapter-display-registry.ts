@@ -96,6 +96,11 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     description: "Gemini CLI harness",
     icon: Gem,
   },
+  lmstudio_local: {
+    label: "LM Studio",
+    description: "Locally hosted model through the LM Studio API",
+    icon: Cpu,
+  },
   grok_local: {
     label: "Grok Build",
     description: "Grok Build harness",
