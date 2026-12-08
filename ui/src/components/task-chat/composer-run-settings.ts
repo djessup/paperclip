@@ -18,7 +18,7 @@ export const EFFORT_LABELS: Record<string, string> = {
 };
 
 const MODEL_ADAPTERS = new Set([
-  "claude_local", "codex_local", "opencode_local", "pi_local", "kimi_local",
+  "claude_local", "codex_local", "copilot_local", "opencode_local", "pi_local", "kimi_local",
   "gemini_local", "cursor", "cursor_cloud", "grok_local", "hermes_local", "paperclip_runner",
 ]);
 
@@ -33,6 +33,7 @@ export function composerDefaultModel(agent: Agent | undefined): string {
   const config = agent.adapterConfig;
   const configured = typeof config.model === "string" ? config.model.trim() : "";
   if (configured) return configured;
+  if (agent.adapterType === "copilot_local") return "auto";
   if (agent.adapterType === "claude_local") {
     const env = config.env && typeof config.env === "object" && !Array.isArray(config.env)
       ? config.env as Record<string, unknown> : {};
