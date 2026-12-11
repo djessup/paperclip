@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createServerAdapter, type } from "../dist/index.js";
+import { createServerAdapter as createServerAdapterFromSubpath } from "../dist/server/index.js";
+import { normalizeCopilotExternalConfig } from "../dist/server/config.js";
+import { buildCopilotExternalEnvironment } from "../dist/server/execute.js";
+import { parseStdoutLine } from "../dist/ui-parser.js";
+import {
+  getUiParserSource,
+  loadExternalAdapterPackage,
+} from "../../../../server/src/adapters/plugin-loader.ts";
+
+test("exports an external adapter with Desktop configuration fields", async () => {
+  const adapter = createServerAdapter();
+  assert.equal(adapter.type, type);
+  assert.equal(adapter.type, "copilot_cli_external");
+  assert.equal(createServerAdapterFromSubpath().type, type);
+  assert.equal(typeof adapter.execute, "function");
+  assert.equal(typeof adapter.testEnvironment, "function");
+  assert.equal(typeof adapter.listSkills, "function");
+  assert.equal(typeof adapter.syncSkills, "function");
+  assert.equal(adapter.runtimeToolDelivery, "environment");
+  assert.equal(adapter.supportsLocalAgentJwt, true);
+  assert.equal(adapter.supportsInstructionsBundle, false);
+  assert.equal(adapter.requiresMaterializedRuntimeSkills, false);
+  assert.equal(adapter.models?.[0]?.id, "auto");
+
+  const schema = await adapter.getConfigSchema?.();
+  assert.ok(schema);
+  assert.deepEqual(
+    schema.fields.map((field) => field.key),
+    ["command", "allowedTools", "timeoutSec", "graceSec"],
+  );
+});
+
+test("normalizes the generic Desktop allowed-tools field for Copilot CLI", () => {
+  assert.deepEqual(
+    normalizeCopilotExternalConfig({ allowedTools: "read, shell\nwrite" }).allowedTools,
+    ["read", "shell", "write"],
+  );
+  assert.deepEqual(
+    normalizeCopilotExternalConfig({}).allowedTools,
+    ["read", "write", "shell"],
+  );
+  assert.deepEqual(
+    normalizeCopilotExternalConfig({ allowedTools: ["read", 1, " shell "] }).allowedTools,
+    ["read", "shell"],
+  );
+});
+
+test("blocks inherited credentials but keeps explicit adapter credentials", () => {
+  const keys = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
+  const previous = new Map(keys.map((key) => [key, process.env[key]]));
+  for (const key of keys) process.env[key] = `inherited-${key}`;
+
+  try {
+    const base = {
+      agent: { id: "agent-1", companyId: "company-1" },
+      config: {},
+      runId: "run-1",
+      context: {},
+    };
+    const inherited = buildCopilotExternalEnvironment(base);
+    for (const key of keys) assert.equal(inherited[key], "");
+
+    const configured = buildCopilotExternalEnvironment({
+      ...base,
+      config: { env: { COPILOT_GITHUB_TOKEN: "configured-token" } },
+    });
+    assert.equal(configured.COPILOT_GITHUB_TOKEN, "configured-token");
+    assert.equal(configured.GH_TOKEN, "");
+    assert.equal(configured.GITHUB_TOKEN, "");
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("parses Copilot sessions, tools, and unrecognized lines for the run viewer", () => {
+  const ts = "2026-12-09T00:00:00.000Z";
+  assert.deepEqual(
+    parseStdoutLine('{"type":"session.start","data":{"sessionId":"abc","selectedModel":"auto"}}', ts),
+    [{ kind: "init", ts, sessionId: "abc", model: "auto" }],
+  );
+  assert.deepEqual(
+    parseStdoutLine('{"type":"tool.execution_start","data":{"toolCallId":"tool-1","toolName":"shell","arguments":{"command":"pwd"}}}', ts),
+    [{ kind: "tool_call", ts, name: "shell", toolUseId: "tool-1", input: { command: "pwd" } }],
+  );
+  assert.deepEqual(
+    parseStdoutLine('{"type":"tool.execution_complete","data":{"toolCallId":"tool-1","toolName":"shell","result":"ok","success":true}}', ts),
+    [{ kind: "tool_result", ts, toolUseId: "tool-1", toolName: "shell", content: "ok", isError: false }],
+  );
+  assert.deepEqual(parseStdoutLine("plain output", ts), [{ kind: "stdout", ts, text: "plain output" }]);
+});
+
+test("loads through Paperclip's external adapter plugin loader", async () => {
+  const packageDir = fileURLToPath(new URL("../", import.meta.url));
+  const adapter = await loadExternalAdapterPackage(
+    "@paperclipai/adapter-copilot-cli-external",
+    packageDir,
+  );
+  assert.equal(adapter.type, type);
+  assert.match(getUiParserSource(type) ?? "", /function parseStdoutLine/);
+});
+
+test("ships a self-contained browser parser", async () => {
+  const manifest = JSON.parse(
+    await readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ) as {
+    exports: Record<string, string>;
+    paperclip: { adapterUiParser: string };
+  };
+  assert.equal(manifest.exports["."], "./dist/index.js");
+  assert.equal(manifest.exports["./ui-parser"], "./dist/ui-parser.js");
+  assert.equal(manifest.paperclip.adapterUiParser, "1.0.0");
+
+  const source = await readFile(new URL("../dist/ui-parser.js", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /^\s*import\b/m);
+  assert.doesNotMatch(source, /\brequire\s*\(/);
+});
