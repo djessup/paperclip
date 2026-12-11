@@ -9,8 +9,34 @@ import {
 } from "./config.js";
 import { execute as executeCopilotExternal } from "./execute.js";
 import { normalizeCopilotSessionId } from "./parse.js";
-import { listCopilotSkills, syncCopilotSkills } from "./skills.js";
+import {
+  listCopilotSkills,
+  syncCopilotSkills,
+  type CopilotSkillContext,
+  type CopilotSkillSnapshot,
+} from "./skills.js";
 import { testEnvironment } from "./test.js";
+
+// The external loader supports these hooks, but adapter-utils@0.3.1 does not type them.
+type CopilotExternalServerAdapterModule = ServerAdapterModule & {
+  runtimeToolDelivery: "environment";
+  supportsInstructionsBundle: boolean;
+  requiresMaterializedRuntimeSkills: boolean;
+  listSkills: (ctx: CopilotSkillContext) => Promise<CopilotSkillSnapshot>;
+  syncSkills: (
+    ctx: CopilotSkillContext,
+    desiredSkills: string[],
+  ) => Promise<CopilotSkillSnapshot>;
+  getConfigSchema: () => {
+    fields: Array<{
+      key: string;
+      label: string;
+      type: "text" | "number";
+      default?: string | number;
+      hint?: string;
+    }>;
+  };
+};
 
 const sessionCodec: AdapterSessionCodec = {
   deserialize(raw) {
@@ -44,7 +70,7 @@ const execute: ServerAdapterModule["execute"] = (ctx) =>
     config: normalizeCopilotExternalConfig(ctx.config),
   });
 
-export function createServerAdapter(): ServerAdapterModule {
+export function createServerAdapter(): CopilotExternalServerAdapterModule {
   return {
     type,
     execute,

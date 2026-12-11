@@ -90,7 +90,6 @@ export function parseStdoutLine(line: string, ts: string): TranscriptEntry[] {
       kind: "tool_result",
       ts,
       toolUseId,
-      toolName: asString(data.toolName) || undefined,
       content,
       isError: data.success === false || Boolean(data.error),
     }];

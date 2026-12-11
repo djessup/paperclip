@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readlink, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServerAdapter, type } from "../dist/index.js";
 import { createServerAdapter as createServerAdapterFromSubpath } from "../dist/server/index.js";
 import { normalizeCopilotExternalConfig } from "../dist/server/config.js";
 import { buildCopilotExternalEnvironment } from "../dist/server/execute.js";
+import { syncCopilotSkills } from "../dist/server/skills.js";
 import { parseStdoutLine } from "../dist/ui-parser.js";
+import { testEnvironment } from "../dist/server/test.js";
 import {
   getUiParserSource,
   loadExternalAdapterPackage,
@@ -51,7 +55,17 @@ test("normalizes the generic Desktop allowed-tools field for Copilot CLI", () =>
 });
 
 test("blocks inherited credentials but keeps explicit adapter credentials", () => {
-  const keys = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
+  const keys = [
+    "COPILOT_GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "PAPERCLIP_API_KEY",
+    "PAPERCLIP_AGENT_ID",
+    "PAPERCLIP_AGENT_PRIVATE_KEY",
+    "PAPERCLIP_RUNTIME_TOOLS_TOKEN",
+    "PAPERCLIP_WAKE_PAYLOAD_JSON",
+    "PAPERCLIPAI_CMD",
+  ];
   const previous = new Map(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) process.env[key] = `inherited-${key}`;
 
@@ -63,20 +77,81 @@ test("blocks inherited credentials but keeps explicit adapter credentials", () =
       context: {},
     };
     const inherited = buildCopilotExternalEnvironment(base);
-    for (const key of keys) assert.equal(inherited[key], "");
+    for (const key of keys) {
+      if (key === "PAPERCLIP_AGENT_ID") continue;
+      assert.equal(inherited[key], "");
+    }
+    assert.equal(inherited.PAPERCLIP_AGENT_ID, "agent-1");
 
     const configured = buildCopilotExternalEnvironment({
       ...base,
-      config: { env: { COPILOT_GITHUB_TOKEN: "configured-token" } },
+      authToken: "run-token",
+      config: {
+        env: {
+          COPILOT_GITHUB_TOKEN: "configured-token",
+          PAPERCLIP_API_KEY: "configured-paperclip-token",
+          PAPERCLIP_AGENT_ID: "configured-agent",
+        },
+      },
     });
     assert.equal(configured.COPILOT_GITHUB_TOKEN, "configured-token");
     assert.equal(configured.GH_TOKEN, "");
     assert.equal(configured.GITHUB_TOKEN, "");
+    assert.equal(configured.PAPERCLIP_API_KEY, "run-token");
+    assert.equal(configured.PAPERCLIP_AGENT_ID, "agent-1");
   } finally {
     for (const [key, value] of previous) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+  }
+});
+
+test("rejects remote execution targets in environment checks", async () => {
+  const result = await testEnvironment({
+    companyId: "company-1",
+    adapterType: "copilot_cli_external",
+    config: {},
+    executionTarget: { kind: "ssh" },
+    environmentName: "Remote host",
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(result.checks[0]?.code, "copilot_cli_external_remote_target_unsupported");
+});
+
+test("syncs Paperclip skills without replacing user-installed skills", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "copilot-cli-external-skills-"));
+  const source = path.join(root, "source", "example");
+  const copilotHome = path.join(root, "copilot-home");
+  const userSkill = path.join(copilotHome, "skills", "custom");
+  const skillKey = "paperclipai/paperclip/example";
+
+  try {
+    await mkdir(source, { recursive: true });
+    await mkdir(userSkill, { recursive: true });
+    const snapshot = await syncCopilotSkills(
+      {
+        adapterType: "copilot_cli_external",
+        config: {
+          env: { COPILOT_HOME: copilotHome },
+          paperclipRuntimeSkills: [
+            {
+              key: skillKey,
+              runtimeName: "example",
+              source,
+              sourceStatus: "available",
+            },
+          ],
+        },
+      },
+      [skillKey],
+    );
+
+    assert.equal(await readlink(path.join(copilotHome, "skills", "example")), source);
+    assert.equal(snapshot.entries.find((entry) => entry.key === skillKey)?.state, "installed");
+    assert.equal(snapshot.entries.find((entry) => entry.key === "custom")?.state, "external");
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -92,7 +167,7 @@ test("parses Copilot sessions, tools, and unrecognized lines for the run viewer"
   );
   assert.deepEqual(
     parseStdoutLine('{"type":"tool.execution_complete","data":{"toolCallId":"tool-1","toolName":"shell","result":"ok","success":true}}', ts),
-    [{ kind: "tool_result", ts, toolUseId: "tool-1", toolName: "shell", content: "ok", isError: false }],
+    [{ kind: "tool_result", ts, toolUseId: "tool-1", content: "ok", isError: false }],
   );
   assert.deepEqual(parseStdoutLine("plain output", ts), [{ kind: "stdout", ts, text: "plain output" }]);
 });

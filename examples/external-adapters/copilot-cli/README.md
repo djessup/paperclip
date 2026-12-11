@@ -15,12 +15,13 @@ Run these commands from this package directory:
 ```sh
 pnpm test
 npm pack
-yalc publish
+pnpm dlx yalc publish
 ```
 
 The test script builds the package before running the contract tests.
-The package depends on the public `@paperclipai/adapter-utils` package. It does
-not require a Paperclip source checkout to run.
+The adapter runtime depends only on the public `@paperclipai/adapter-utils`
+package. The repository test also loads it through Paperclip's local external
+adapter loader.
 
 ## Install in Paperclip Desktop
 
@@ -45,7 +46,7 @@ allowed tools include `shell`, which can run arbitrary commands. Restrict this
 list when possible. The adapter runs on the Paperclip host and does not support
 remote execution.
 
-To try a yalc-published build, run `yalc add
+To try a yalc-published build, run `pnpm dlx yalc add
 @paperclipai/adapter-copilot-cli-external` in a temporary package project and
 run `npm install --omit=dev` there. In Paperclip, choose **Settings → Adapters
 → Local path** and enter the installed package directory, such as

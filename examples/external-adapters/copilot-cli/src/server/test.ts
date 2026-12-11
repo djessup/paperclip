@@ -23,8 +23,13 @@ function normalizeEnv(input: unknown): Record<string, string> {
   );
 }
 
+interface CopilotEnvironmentTestContext extends AdapterEnvironmentTestContext {
+  executionTarget?: { kind: string } | null;
+  environmentName?: string | null;
+}
+
 export async function testEnvironment(
-  ctx: AdapterEnvironmentTestContext,
+  ctx: CopilotEnvironmentTestContext,
 ): Promise<AdapterEnvironmentTestResult> {
   const checks: AdapterEnvironmentCheck[] = [];
   const config = parseObject(ctx.config);

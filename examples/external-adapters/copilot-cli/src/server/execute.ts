@@ -7,8 +7,6 @@ import {
   asString,
   asStringArray,
   buildPaperclipEnv,
-  buildRuntimeToolsEnv,
-  DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
   ensurePathInEnv,
@@ -16,7 +14,6 @@ import {
   redactEnvForLogs,
   renderTemplate,
   runChildProcess,
-  sanitizeInheritedPaperclipEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   isCopilotUnknownSessionError,
@@ -35,6 +32,70 @@ function normalizeEnv(input: Record<string, unknown>): Record<string, string> {
   );
 }
 
+const INHERITED_PAPERCLIP_ENV_ALLOWLIST = new Set([
+  "PAPERCLIP_RUNTIME_API_URL",
+  "PAPERCLIP_LISTEN_HOST",
+  "PAPERCLIP_LISTEN_PORT",
+]);
+const AGENT_IDENTITY_ENV_KEYS = new Set([
+  "PAPERCLIP_AGENT_KEY_ID",
+  "PAPERCLIP_AGENT_PUBLIC_KEY",
+  "PAPERCLIP_AGENT_PRIVATE_KEY",
+]);
+
+function filterConfiguredEnv(input: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(normalizeEnv(input)).filter(([key]) =>
+      key !== "PAPERCLIP_API_KEY" &&
+      key !== "PAPERCLIP_WAKE_PAYLOAD_JSON" &&
+      !AGENT_IDENTITY_ENV_KEYS.has(key.toUpperCase())
+    ),
+  );
+}
+
+// adapter-utils@0.3.1 inherits process.env without filtering Paperclip state.
+function maskInheritedPaperclipEnv(): Record<string, string> {
+  const overrides: Record<string, string> = {};
+  for (const key of Object.keys(process.env)) {
+    const normalizedKey = key.toUpperCase();
+    if (
+      normalizedKey === "PAPERCLIPAI_CMD" ||
+      AGENT_IDENTITY_ENV_KEYS.has(normalizedKey) ||
+      (key.startsWith("PAPERCLIP_") && !INHERITED_PAPERCLIP_ENV_ALLOWLIST.has(key))
+    ) {
+      overrides[key] = "";
+    }
+  }
+  return overrides;
+}
+
+interface CopilotRuntimeTools {
+  mcpEndpoint: string;
+  bearerToken: string;
+  expiresAt: string;
+  rest: {
+    connectionsSearch: string;
+    connectionRequest: string;
+  };
+  tools: string[];
+  guidance: string;
+}
+
+function buildCopilotRuntimeToolsEnv(
+  access: CopilotRuntimeTools | null | undefined,
+): Record<string, string> {
+  if (!access) return {};
+  return {
+    PAPERCLIP_RUNTIME_TOOLS_MCP_URL: access.mcpEndpoint,
+    PAPERCLIP_RUNTIME_TOOLS_TOKEN: access.bearerToken,
+    PAPERCLIP_RUNTIME_TOOLS_EXPIRES_AT: access.expiresAt,
+    PAPERCLIP_RUNTIME_TOOLS_CONNECTIONS_SEARCH_URL: access.rest.connectionsSearch,
+    PAPERCLIP_RUNTIME_TOOLS_CONNECTION_REQUEST_URL: access.rest.connectionRequest,
+    PAPERCLIP_RUNTIME_TOOLS_AVAILABLE: access.tools.join(","),
+    PAPERCLIP_RUNTIME_TOOLS_GUIDANCE: access.guidance,
+  };
+}
+
 function readSession(raw: unknown): { sessionId: string; cwd: string } | null {
   const params = parseObject(raw);
   const sessionId =
@@ -46,25 +107,28 @@ function readSession(raw: unknown): { sessionId: string; cwd: string } | null {
 
 interface CopilotEnvironmentContext {
   agent: { id: string; companyId: string };
-  agentIdentity?: Parameters<typeof buildPaperclipEnv>[1];
-  runtimeTools?: Parameters<typeof buildRuntimeToolsEnv>[0];
+  runtimeTools?: CopilotRuntimeTools | null;
   config: Record<string, unknown>;
   runId: string;
   context: Record<string, unknown>;
   authToken?: string;
 }
 
+interface CopilotExecutionContext extends AdapterExecutionContext {
+  executionTarget?: { kind: string } | null;
+  runtimeTools?: CopilotRuntimeTools | null;
+}
+
 export function buildCopilotExternalEnvironment(
   ctx: CopilotEnvironmentContext,
 ): Record<string, string> {
-  const inherited = normalizeEnv(sanitizeInheritedPaperclipEnv(process.env));
-  const configuredEnv = normalizeEnv(parseObject(ctx.config.env));
+  const configuredEnv = filterConfiguredEnv(parseObject(ctx.config.env));
 
   const env = {
-    ...inherited,
-    ...buildPaperclipEnv(ctx.agent, ctx.agentIdentity),
-    ...buildRuntimeToolsEnv(ctx.runtimeTools),
+    ...maskInheritedPaperclipEnv(),
     ...configuredEnv,
+    ...buildPaperclipEnv(ctx.agent),
+    ...buildCopilotRuntimeToolsEnv(ctx.runtimeTools),
   };
   for (const key of ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]) {
     if (!Object.hasOwn(configuredEnv, key)) env[key] = "";
@@ -88,8 +152,27 @@ export function buildCopilotExternalEnvironment(
   if (issueIds.length > 0) env.PAPERCLIP_LINKED_ISSUE_IDS = issueIds.join(",");
   if (ctx.authToken && !env.PAPERCLIP_API_KEY) env.PAPERCLIP_API_KEY = ctx.authToken;
 
-  return normalizeEnv(ensurePathInEnv(env));
+  const inheritedPath = {
+    ...(typeof process.env.PATH === "string" ? { PATH: process.env.PATH } : {}),
+    ...(typeof process.env.Path === "string" ? { Path: process.env.Path } : {}),
+  };
+  return normalizeEnv(ensurePathInEnv({ ...inheritedPath, ...env }));
 }
+
+const DEFAULT_COPILOT_PROMPT_TEMPLATE = [
+  "You are agent {{agent.id}} ({{agent.name}}).",
+  "",
+  "Connection tools:",
+  "- Storing a company or personal credential in Paperclip Secrets is distinct from connecting an external service. Use `search_api` to discover secret metadata and secure human-entry guidance; do not require an external provider choice merely to store an already-requested credential. Values stay in the human's secure entry surface, never in comments; personal values belong to the signed-in person.",
+  "- When the user asks to connect a service, call `connections_search` before any service tool, even if already installed. Also search when a task needs a service and usable access is uncertain. Search by its name or capability and follow the returned `instruction`.",
+  "- Distinguish tool, chat/channel, and AI account purposes. Use `search_api` and `call_api` for authorized connection configuration requested by the user. Standard agents can manage connections under their responsible user's authority; inspect the returned capabilities and respect explicit restrictions. Reuse saved accounts and setup drafts.",
+  "- Suggest a relevant connection when it would help the task and usable access is missing. Respect recorded declines and provider choices. Ask only for missing decisions, consent, credentials, or authority; never ask for credentials in comments. Hand off the exact required human action at the saved setup link, then inspect status and continue through the API.",
+  "- If a tool call is blocked by Off/Ask first or missing installation access, use `connection_request` with the saved connectionId and required toolNames. Do not silently relax policy to work around a failed call. You may perform an access-policy change explicitly requested by the user when authorized; never approve your own governed action or change your own principal permissions.",
+  "- A connection or access request card is addressed to one person. Only that person can complete or decline it; another member, and you, cannot finish it for them. When someone else offers to, say whose action it is waiting on and point to the request instead of encouraging them.",
+  "- Report saved, authenticated, usable, and verified as separate states. A saved connection is not proof of successful authentication or a verified provider action.",
+  "- When waiting for user action, finish independent work, then yield without retrying or polling. On continuation, follow the recorded outcome and use the installed connection.",
+  "- Do not use connection tools for arbitrary MCP URLs or unrelated work.",
+].join("\n");
 
 function buildArgs(input: {
   prompt: string;
@@ -121,7 +204,7 @@ function buildArgs(input: {
 function getPrompt(ctx: AdapterExecutionContext): string {
   const template = asString(
     ctx.config.promptTemplate,
-    DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
+    DEFAULT_COPILOT_PROMPT_TEMPLATE,
   );
   const run = parseObject(ctx.context.run);
   const company = parseObject(ctx.context.company);
@@ -149,7 +232,8 @@ function getErrorMessage(
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
-  if (ctx.executionTarget && ctx.executionTarget.kind !== "local") {
+  const extendedContext = ctx as CopilotExecutionContext;
+  if (extendedContext.executionTarget && extendedContext.executionTarget.kind !== "local") {
     const errorMessage = "copilot_cli_external runs on the Paperclip host and does not support remote execution targets.";
     await ctx.onLog("stderr", `${errorMessage}\n`);
     return {
@@ -173,7 +257,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     .map((tool) => tool.trim())
     .filter(Boolean);
   const prompt = getPrompt(ctx);
-  const env = buildCopilotExternalEnvironment(ctx);
+  const env = buildCopilotExternalEnvironment({
+    ...ctx,
+    runtimeTools: extendedContext.runtimeTools,
+  });
   const timeoutSec = Math.max(0, asNumber(ctx.config.timeoutSec, 0));
   const graceSec = Math.max(0, asNumber(ctx.config.graceSec, 15));
   const secretEnvNames = Object.keys(env).filter(
@@ -236,7 +323,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       timeoutSec,
       graceSec,
       onLog: ctx.onLog,
-      onSpawn: ctx.onSpawn,
     });
   };
 
@@ -286,7 +372,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         inputTokens: parsed.usage.inputTokens,
         outputTokens: parsed.usage.outputTokens,
         cachedInputTokens: parsed.usage.cachedInputTokens,
-        cacheWriteTokens: parsed.usage.cacheWriteTokens,
       }
     : undefined;
 
@@ -296,7 +381,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     timedOut: processResult.timedOut,
     errorMessage,
     usage,
-    usageComplete: parsed.usage !== null,
     sessionId: activeSessionId,
     sessionParams,
     sessionDisplayId: activeSessionId,
@@ -304,7 +388,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     model: parsed.model ?? model,
     billingType: "unknown",
     costUsd: null,
-    costStatus: "unpriced",
     summary: parsed.summary,
     resultJson: {
       sessionId: activeSessionId,
